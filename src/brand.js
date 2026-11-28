@@ -1,6 +1,6 @@
-// The app's name and look in one place. Change NAME here when you pick the final brand.
+// The app's name and look in one place. Brand: Cake on the Go (cakeonthego.com).
 export const BRAND = {
-  name: 'Cake Builder',
+  name: 'Cake on the Go',
   tagline: 'Custom cakes from local bakers',
   region: 'Metro Vancouver',
   color: '#BE185D',
