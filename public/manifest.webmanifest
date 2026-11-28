@@ -1,6 +1,6 @@
 {
-  "name": "Cake Builder",
-  "short_name": "Cake Builder",
+  "name": "Cake on the Go",
+  "short_name": "Cake on the Go",
   "description": "Custom cakes from local bakers in Metro Vancouver",
   "start_url": "/",
   "display": "standalone",
