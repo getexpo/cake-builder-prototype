@@ -3,6 +3,7 @@ import { CATEGORIES } from './catalog.js'
 import { documentUrl, friendlyError, supabase } from './supabaseClient.js'
 import { Badge, IMMIGRATION_STATUSES, Loading, Notice, Shell, SignInScreen, money, useAccountGate, useSession, when } from './partnerShared.jsx'
 import { ChatThread, ConversationList, useConversations } from './widgets.jsx'
+import { businessFrom, invoiceNumber, invoicesCsv, openInvoice } from './invoice.js'
 
 const TITLE = 'Admin'
 
@@ -63,6 +64,7 @@ function AdminHome({ user }) {
     { id: 'bakeries', label: 'Bakeries', count: pendingBakeries },
     { id: 'orders', label: 'Orders', count: openOrders },
     { id: 'messages', label: 'Messages', count: adminUnread },
+    { id: 'invoices', label: 'Invoices' },
     { id: 'settings', label: 'Settings' },
   ]
 
@@ -73,6 +75,7 @@ function AdminHome({ user }) {
       {tab === 'bakeries' ? <Applications kind="bakery" rows={bakeries} shops={shops} onChanged={load} /> : null}
       {tab === 'orders' ? <Orders orders={orders} onChanged={load} /> : null}
       {tab === 'messages' ? <AdminMessages conversations={allChats} reload={reloadChats} /> : null}
+      {tab === 'invoices' ? <Invoices /> : null}
       {tab === 'settings' ? <AdminSettings liveCount={shops.filter((shop) => shop.active).length} /> : null}
     </Shell>
   )
@@ -311,11 +314,180 @@ function AdminSettings({ liveCount }) {
         <p className="pt-muted">The 20 sample bakeries show customers how the app works. They are labelled “Preview” and can’t take orders. Hide them once enough real bakeries are live. You have {liveCount} live {liveCount === 1 ? 'bakery' : 'bakeries'} now.</p>
         <button type="button" className={`pt-btn ${samples ? '' : 'is-ghost'}`} disabled={busy} onClick={() => setSetting('show_sample_shops', !samples)}>{samples ? 'Hide sample bakeries' : 'Show sample bakeries again'}</button>
       </section>
+      <PromoCodes />
+      <BusinessDetails value={settings.invoice_business} busy={busy} onSave={(form) => setSetting('invoice_business', form)} />
       <section className="pt-card pt-stack">
         <div className="pt-row"><h2 className="pt-h2">Text messages</h2><span className={`pt-flag ${on('sms_enabled', false) ? 'is-good' : 'is-warn'}`}>{on('sms_enabled', false) ? 'On' : 'Off'}</span></div>
         <p className="pt-muted">{on('sms_enabled', false) ? 'Phone codes, order updates and licence reminders are being texted.' : 'Off until Twilio is set up. Phone numbers are accepted without a code, and no texts go out.'}</p>
       </section>
       {error ? <Notice kind="error">{error}</Notice> : null}
     </div>
+  )
+}
+
+function monthKey(date) {
+  return new Date(date).toLocaleDateString('en-CA', { timeZone: 'America/Vancouver', year: 'numeric', month: '2-digit' }).slice(0, 7)
+}
+
+function Invoices() {
+  const [month, setMonth] = useState(() => monthKey(new Date()))
+  const [rows, setRows] = useState(null)
+  const [business, setBusiness] = useState(null)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    supabase.from('app_settings').select('value').eq('key', 'invoice_business').maybeSingle().then(({ data }) => setBusiness(businessFrom(data?.value)))
+  }, [])
+  useEffect(() => {
+    let live = true
+    setRows(null); setError('')
+    const [y, m] = month.split('-').map(Number)
+    // Vancouver month boundaries, padded a day each side, then filtered exactly below.
+    const from = new Date(Date.UTC(y, m - 1, 1) - 86400000).toISOString()
+    const to = new Date(Date.UTC(y, m, 1) + 86400000).toISOString()
+    supabase.from('orders').select('*').gte('created_at', from).lt('created_at', to).order('created_at', { ascending: true }).limit(5000).then(({ data, error: err }) => {
+      if (!live) return
+      if (err) setError(friendlyError(err))
+      setRows((data || []).filter((o) => monthKey(o.created_at) === month))
+    })
+    return () => { live = false }
+  }, [month])
+
+  const paid = (rows || []).filter((o) => o.status !== 'cancelled')
+  const sum = (key) => paid.reduce((acc, o) => acc + Number(o[key] || 0), 0)
+  const label = new Date(`${month}-15T12:00:00Z`).toLocaleDateString('en-CA', { month: 'long', year: 'numeric', timeZone: 'UTC' })
+
+  function download() {
+    const blob = new Blob([invoicesCsv(rows || [], business)], { type: 'text/csv' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url; a.download = `cake-on-the-go-invoices-${month}.csv`
+    document.body.appendChild(a); a.click(); a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
+  return (
+    <div className="pt-stack">
+      <section className="pt-card pt-stack">
+        <div className="pt-row">
+          <h2 className="pt-h2">Invoices · {label}</h2>
+          <input type="month" className="pt-input" style={{ maxWidth: 180 }} value={month} onChange={(e) => e.target.value && setMonth(e.target.value)} aria-label="Month" />
+        </div>
+        {rows ? (
+          <div className="pt-stats">
+            <div><strong>{paid.length}</strong><span className="pt-muted pt-small">paid orders</span></div>
+            <div><strong>{money(sum('total'))}</strong><span className="pt-muted pt-small">collected</span></div>
+            <div><strong>{money(sum('tax'))}</strong><span className="pt-muted pt-small">{business?.gst ? 'GST' : 'tax'}</span></div>
+            <div><strong>{money(sum('subtotal'))}</strong><span className="pt-muted pt-small">cakes (bakery sales)</span></div>
+            <div><strong>{money(sum('driver_pay') + sum('tip'))}</strong><span className="pt-muted pt-small">drivers (pay + tips)</span></div>
+          </div>
+        ) : null}
+        <div className="pt-row">
+          <button type="button" className="pt-btn" disabled={!rows || !rows.length} onClick={download}>Download {label} (CSV)</button>
+          <span className="pt-muted pt-small">Opens in Excel or Google Sheets. Send it to your accountant each month.</span>
+        </div>
+      </section>
+      {error ? <Notice kind="error">{error}</Notice> : null}
+      {!rows ? <p className="pt-muted" role="status">Loading…</p> : !rows.length ? <div className="pt-empty"><strong>No orders in {label}</strong></div> : (
+        <div className="pt-table" role="table" aria-label="Invoices">
+          {rows.slice().reverse().map((o) => (
+            <div key={o.id} className="pt-tr" role="row">
+              <span role="cell"><strong>{invoiceNumber(o)}</strong><br /><span className="pt-muted pt-small">{when(o.created_at)}</span></span>
+              <span role="cell">{o.customer_name || o.customer_email}<br /><span className="pt-muted pt-small">{o.bakery_name}</span></span>
+              <span role="cell">{money(o.total)}<br /><span className="pt-muted pt-small">{o.status === 'cancelled' ? 'Cancelled' : 'Paid'}</span></span>
+              <span role="cell"><button type="button" className="pt-btn is-ghost is-small" onClick={() => openInvoice(o, business)}>View / PDF</button></span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function BusinessDetails({ value, onSave, busy }) {
+  const [form, setForm] = useState(() => businessFrom(value))
+  const [saved, setSaved] = useState(false)
+  useEffect(() => { setForm(businessFrom(value)) }, [value])
+  const field = (key, label, hint, placeholder) => (
+    <label className="pt-field">
+      <span className="pt-label">{label}</span>
+      <input className="pt-input" value={form[key] || ''} placeholder={placeholder} onChange={(e) => { setSaved(false); setForm({ ...form, [key]: e.target.value }) }} />
+      {hint ? <span className="pt-muted pt-small">{hint}</span> : null}
+    </label>
+  )
+  return (
+    <section className="pt-card pt-stack">
+      <h2 className="pt-h2">Invoice details</h2>
+      <p className="pt-muted">Printed at the top of every customer invoice and receipt.</p>
+      {field('name', 'Brand name', '', 'Cake on the Go')}
+      {field('legal_name', 'Legal business name (optional)', 'Your corporation or registered name, if you have one.', '')}
+      {field('address', 'Business address', '', 'Metro Vancouver, BC')}
+      {field('email', 'Support email', 'Shown so customers can ask about an order.', 'hello@cakeonthego.com')}
+      {field('gst', 'GST number (optional)', 'Only add this once you’re registered for GST. Invoices then label tax as GST and show your number.', '123456789 RT0001')}
+      <div className="pt-row">
+        <button type="button" className="pt-btn" disabled={busy} onClick={async () => { await onSave(form); setSaved(true) }}>Save invoice details</button>
+        {saved ? <span className="pt-muted pt-small">Saved</span> : null}
+      </div>
+    </section>
+  )
+}
+
+const PROMO_KINDS = { percent: '% off cakes', amount: '$ off cakes', free_test: 'Test: everything $0 (admins only)' }
+
+function PromoCodes() {
+  const [list, setList] = useState(null)
+  const [form, setForm] = useState({ code: '', kind: 'percent', value: '10', label: '', once: true, max: '' })
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const load = useCallback(async () => {
+    const { data, error: err } = await supabase.rpc('admin_list_promos')
+    if (err) setError(friendlyError(err))
+    setList(data || [])
+  }, [])
+  useEffect(() => { load() }, [load])
+  async function save(row) {
+    setBusy(true); setError('')
+    const { error: err } = await supabase.rpc('admin_save_promo', {
+      p_code: row.code, p_kind: row.kind, p_value: Number(row.value) || 0, p_label: row.label || '',
+      p_active: row.active ?? true, p_once: row.once_per_customer ?? row.once ?? true, p_max: row.max_uses ?? (row.max ? Number(row.max) : null),
+    })
+    setBusy(false)
+    if (err) { setError(friendlyError(err)); return false }
+    await load()
+    return true
+  }
+  const describe = (p) => (p.kind === 'percent' ? `${Number(p.value)}% off cakes` : p.kind === 'amount' ? `${money(p.value)} off cakes` : 'Everything $0 · admins only')
+  const valid = /^[A-Z0-9_-]{3,24}$/.test(form.code) && (form.kind === 'free_test' || Number(form.value) > 0)
+  return (
+    <section className="pt-card pt-stack">
+      <h2 className="pt-h2">Promo codes</h2>
+      <p className="pt-muted">Customers type these at checkout. Use <strong>TESTFREE</strong> while signed in as an admin to place a $0 test order. The bakery sees it marked “Test order, no need to bake”.</p>
+      {!list ? <p className="pt-muted">Loading…</p> : list.length ? (
+        <div className="pt-table" role="table" aria-label="Promo codes">
+          {list.map((p) => (
+            <div key={p.code} className="pt-tr" role="row">
+              <span role="cell"><strong>{p.code}</strong><br /><span className="pt-muted pt-small">{p.label || describe(p)}</span></span>
+              <span role="cell">{describe(p)}<br /><span className="pt-muted pt-small">{p.once_per_customer ? 'Once per customer' : 'Unlimited per customer'}{p.max_uses ? ` · max ${p.max_uses}` : ''}</span></span>
+              <span role="cell">Used {p.uses}×<br /><span className={`pt-flag ${p.active ? 'is-good' : 'is-warn'}`}>{p.active ? 'On' : 'Off'}</span></span>
+              <span role="cell"><button type="button" className="pt-btn is-ghost is-small" disabled={busy} onClick={() => save({ ...p, active: !p.active })}>{p.active ? 'Turn off' : 'Turn on'}</button></span>
+            </div>
+          ))}
+        </div>
+      ) : <div className="pt-empty"><strong>No codes yet</strong></div>}
+      <h3 className="pt-label">New code</h3>
+      <div className="pt-grid-2">
+        <label className="pt-field"><span className="pt-label">Code</span><input className="pt-input" value={form.code} placeholder="WELCOME10" onChange={(e) => setForm({ ...form, code: e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24) })} /></label>
+        <label className="pt-field"><span className="pt-label">Type</span>
+          <select className="pt-input" value={form.kind} onChange={(e) => setForm({ ...form, kind: e.target.value })}>
+            {Object.entries(PROMO_KINDS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+          </select>
+        </label>
+        {form.kind !== 'free_test' ? <label className="pt-field"><span className="pt-label">{form.kind === 'percent' ? 'Percent off' : 'Dollars off'}</span><input className="pt-input" inputMode="decimal" value={form.value} onChange={(e) => setForm({ ...form, value: e.target.value.replace(/[^\d.]/g, '') })} /></label> : null}
+        <label className="pt-field"><span className="pt-label">Shown to customer (optional)</span><input className="pt-input" value={form.label} placeholder="10% off your first cake" onChange={(e) => setForm({ ...form, label: e.target.value })} /></label>
+        <label className="pt-field"><span className="pt-label">Total uses allowed (optional)</span><input className="pt-input" inputMode="numeric" value={form.max} placeholder="No limit" onChange={(e) => setForm({ ...form, max: e.target.value.replace(/\D/g, '') })} /></label>
+        <label className="pt-check"><input type="checkbox" checked={form.once} onChange={(e) => setForm({ ...form, once: e.target.checked })} /> Each customer can use it once</label>
+      </div>
+      <div className="pt-row"><button type="button" className="pt-btn" disabled={busy || !valid} onClick={async () => { if (await save(form)) setForm({ code: '', kind: 'percent', value: '10', label: '', once: true, max: '' }) }}>Add code</button></div>
+      {error ? <Notice kind="error">{error}</Notice> : null}
+    </section>
   )
 }

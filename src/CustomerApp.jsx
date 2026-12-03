@@ -10,6 +10,7 @@ import { OccasionsScreen, dismissPrompt, promptDismissed, upcoming, useOccasions
 import { countdown, occasionTitle } from './occasions.js'
 import { BRAND } from './brand.js'
 import { orderPhotoUrls, shopPhotoUrl, uploadOrderPhoto } from './photos.js'
+import { invoiceNumber, openInvoice } from './invoice.js'
 import './customer.css'
 
 // Customer-facing app (redesign). All data and actions come from App via `ctx`,
@@ -329,6 +330,7 @@ function Icon({ name, size = 22 }) {
     plus: <path d="M12 5v14M5 12h14" />,
     chat: <path d="M4 5h16v11H9l-5 4z" />,
     calendar: <><rect x="3" y="5" width="18" height="16" rx="2" /><path d="M3 10h18M8 3v4M16 3v4" /></>,
+    download: <><path d="M12 4v11" /><path d="m7 10 5 5 5-5" /><path d="M5 20h14" /></>,
     store: <><path d="M4 10h16l-1-5H5z" /><path d="M5 10v10h14V10" /><path d="M10 20v-5h4v5" /></>,
   }
   return (
@@ -510,6 +512,7 @@ export default function CustomerApp({ ctx }) {
   const [liveShops, setLiveShops] = useState([])
   // Sample bakeries show how the app works until real ones join. Admin turns them off at launch.
   const [showSamples, setShowSamples] = useState(true)
+  const [invoiceBusiness, setInvoiceBusiness] = useState(null)
   const bakeries = useMemo(() => [...liveShops, ...(showSamples ? SHOPS.map((shop) => ({ ...shop, sample: true })) : [])], [liveShops, showSamples])
   const [sbUser, setSbUser] = useState(null)
   const [photoBusy, setPhotoBusy] = useState(false)
@@ -569,7 +572,7 @@ export default function CustomerApp({ ctx }) {
 
   useEffect(() => {
     const wanted = new URLSearchParams(window.location.search).get('view')
-    if (wanted === 'messages' || wanted === 'occasions') setView(wanted)
+    if (wanted === 'messages' || wanted === 'occasions' || wanted === 'orders') setView(wanted)
   }, [setView])
 
   // How booked each day is, so full days are greyed out.
@@ -598,8 +601,10 @@ export default function CustomerApp({ ctx }) {
     supabase.auth.getSession().then(({ data }) => setSbUser(data.session?.user || null))
     const { data: listener } = supabase.auth.onAuthStateChange((event, session) => { if (event !== 'TOKEN_REFRESHED') setSbUser(session?.user || null) })
     supabase.from('bakeries').select('*').eq('active', true).then(({ data }) => setLiveShops((data || []).map(liveShopFromRow)))
-    supabase.from('app_settings').select('value').eq('key', 'show_sample_shops').maybeSingle().then(({ data }) => {
-      if (data && (data.value === false || data.value === 'false')) setShowSamples(false)
+    supabase.from('app_settings').select('key, value').in('key', ['show_sample_shops', 'invoice_business']).then(({ data }) => {
+      const byKey = Object.fromEntries((data || []).map((row) => [row.key, row.value]))
+      if (byKey.show_sample_shops === false || byKey.show_sample_shops === 'false') setShowSamples(false)
+      if (byKey.invoice_business) setInvoiceBusiness(byKey.invoice_business)
     })
     return () => listener.subscription.unsubscribe()
   }, [])
@@ -1481,22 +1486,37 @@ export default function CustomerApp({ ctx }) {
     const phone = (checkout.phone || details.phone || '').trim()
 
     // One order per date.
-    const groups = [...new Set(cart.map((item) => item.date || ''))].sort().map((date) => {
+    const promo = checkout.promo
+    const freeTest = promo?.kind === 'free_test'
+    const round2 = (n) => Math.round(n * 100) / 100
+    const groups = [...new Set(cart.map((item) => item.date || ''))].sort().map((date, index) => {
       const items = cart.filter((item) => (item.date || '') === date)
       const lead = Math.max(...items.map((item) => leadFor(item, shop)))
       const times = date ? timesOn(date, shop, lead) : []
       const time = times.includes(checkout.times[date]) ? checkout.times[date] : times[0]
       const subtotal = items.reduce((sum, item) => sum + (item.unitPrice ?? item.totalPrice ?? 0) * (item.quantity || 1), 0)
       const deliveryFee = delivery ? DELIVERY_FEE : 0
-      const tax = Math.round((subtotal + deliveryFee + SERVICE_FEE) * 0.05 * 100) / 100
-      const tip = delivery ? tipAmount(checkout.tip, subtotal) : 0
-      const total = Math.round((subtotal + deliveryFee + SERVICE_FEE + tax + tip) * 100) / 100
-      return { date, items, times, time, subtotal, deliveryFee, service: SERVICE_FEE, tax, tip, total }
+      // Promo: a test code makes every order $0; other codes take money off the cakes on the first order.
+      const cakeOff = freeTest ? 0 : promo && index === 0 ? (promo.kind === 'percent' ? round2(subtotal * Math.min(Number(promo.value), 100) / 100) : Math.min(Number(promo.value), subtotal)) : 0
+      const discount = freeTest ? round2(subtotal + deliveryFee + SERVICE_FEE) : cakeOff
+      const tax = freeTest ? 0 : round2((subtotal - cakeOff + deliveryFee + SERVICE_FEE) * 0.05)
+      const tip = delivery && !freeTest ? tipAmount(checkout.tip, subtotal) : 0
+      const total = Math.max(0, round2(subtotal + deliveryFee + SERVICE_FEE + tax + tip - discount))
+      const promoCode = freeTest || discount > 0 ? promo.code : null
+      return { date, items, times, time, subtotal, deliveryFee, service: SERVICE_FEE, tax, tip, total, discount, promoCode }
     })
     const sum = (key) => Math.round(groups.reduce((acc, group) => acc + group[key], 0) * 100) / 100
     const many = groups.length > 1
     const timesMissing = groups.some((group) => !group.date || !group.time)
     const blocker = cartShop?.sample ? 'This is a preview bakery, so it can’t take orders. Pick a real bakery to order.' : !signedIn ? '' : timesMissing ? 'Pick an available date for every item' : delivery && !address.line1 ? 'Add a delivery address' : !phone ? 'Add a phone number' : phoneProblem(phone) ? 'Enter a 10-digit phone number' : !checkout.phoneOk ? 'Confirm your phone number: tap “Text me a code”' : card.last4.length !== 4 ? 'Add a card' : ''
+
+    async function applyPromo() {
+      const code = (checkout.promoInput || '').trim().toUpperCase()
+      if (!code) return
+      setCheckout((current) => ({ ...current, promoBusy: true, promoError: '' }))
+      const { data, error } = await supabase.rpc('check_promo', { p_code: code })
+      setCheckout((current) => ({ ...current, promoBusy: false, promo: error ? null : data, promoError: error ? friendlyError(error) : '' }))
+    }
 
     function setItemDate(itemId, date) {
       setCart(cart.map((item) => (item.id === itemId ? { ...item, date } : item)))
@@ -1533,6 +1553,8 @@ export default function CustomerApp({ ctx }) {
           tax: group.tax,
           tip: group.tip,
           total: group.total,
+          promo_code: group.promoCode,
+          discount: group.discount,
           fulfillment: delivery ? 'delivery' : 'pickup',
           // Customers choose a date only; the bakery and driver arrange the exact time.
           ready_at: vanMoment(group.date, '12:00').toISOString(),
@@ -1562,7 +1584,7 @@ export default function CustomerApp({ ctx }) {
       setMyOrders((current) => [...placed, ...current])
       setCart([])
       setPlacedIds(placed.map((order) => order.id))
-      setCheckout((current) => ({ ...current, placing: false, notes: '', times: {} }))
+      setCheckout((current) => ({ ...current, placing: false, notes: '', times: {}, promo: null, promoInput: '' }))
       scrollTop()
     }
 
@@ -1691,11 +1713,31 @@ export default function CustomerApp({ ctx }) {
             </section>
           ) : null}
 
+          {signedIn ? (
+            <section className="ca-stack-8">
+              <h2 className="ca-h3">Promo code</h2>
+              {promo ? (
+                <div className="ca-promo-applied">
+                  <Icon name="check" size={18} />
+                  <span><strong>{promo.code}</strong>{promo.label ? ` · ${promo.label}` : ''}</span>
+                  <button type="button" className="ca-link" onClick={() => setCheckout((current) => ({ ...current, promo: null, promoInput: '', promoError: '' }))}>Remove</button>
+                </div>
+              ) : (
+                <div className="ca-promo-row">
+                  <input className="ca-input" aria-label="Promo code" placeholder="Enter code" autoCapitalize="characters" value={checkout.promoInput || ''} onChange={(event) => setCheckout((current) => ({ ...current, promoInput: event.target.value.toUpperCase(), promoError: '' }))} onKeyDown={(event) => { if (event.key === 'Enter') applyPromo() }} />
+                  <button type="button" className="ca-btn ca-btn-ghost" disabled={!(checkout.promoInput || '').trim() || checkout.promoBusy} onClick={applyPromo}>Apply</button>
+                </div>
+              )}
+              {checkout.promoError ? <p className="ca-error" role="alert">{checkout.promoError}</p> : null}
+            </section>
+          ) : null}
+
           <dl className="ca-totals">
             <dt>Subtotal</dt><dd>{money(sum('subtotal'))}</dd>
             {delivery ? <><dt>Delivery fee{many ? ` × ${groups.length}` : ''}</dt><dd>{money(sum('deliveryFee'))}</dd></> : null}
             <dt>Service fee{many ? ` × ${groups.length}` : ''}</dt><dd>{money(sum('service'))}</dd>
             <dt>GST</dt><dd>{money(sum('tax'))}</dd>
+            {sum('discount') ? <><dt>{freeTest ? 'Test code (everything free)' : `Promo ${promo?.code || ''}`}</dt><dd>−{money(sum('discount'))}</dd></> : null}
             {sum('tip') ? <><dt>Driver tip{many && checkout.tip.mode === 'custom' && checkout.tip.kind === '$' ? ` × ${groups.length}` : ''}</dt><dd>{money(sum('tip'))}</dd></> : null}
             <dt className="ca-total">Total</dt><dd className="ca-total">{money(sum('total'))}</dd>
           </dl>
@@ -1731,7 +1773,7 @@ export default function CustomerApp({ ctx }) {
           <div className="ca-stack-4">
             <span className="ca-accent-text ca-small">{order.fulfillment === 'delivery' ? 'Delivery' : 'Pickup'} · {order.ready_window}</span>
             <h1 className="ca-h1">{headline}</h1>
-            <span className="ca-muted">{order.bakery_name} · Order #{String(order.id).slice(0, 6).toUpperCase()}</span>
+            <span className="ca-muted">{order.bakery_name} · Order {invoiceNumber(order)}</span>
             {driverLine ? <span className="ca-small ca-strong-muted">{driverLine}</span> : null}
           </div>
           {!cancelled ? (
@@ -1753,6 +1795,7 @@ export default function CustomerApp({ ctx }) {
           {needsTip(order) ? <div className="ca-tip-card"><TipAfterDelivery order={order} onDone={() => { dismissTip(order.id); loadOrders() }} onSkip={() => dismissTip(order.id)} /></div> : null}
           {order.tip_added_at && Number(order.tip) ? <p className="ca-muted ca-small">You tipped {money(order.tip)}. Thank you!</p> : null}
           <button type="button" className="ca-btn ca-btn-ghost" onClick={() => openChat({ id: order.bakery_id, name: order.bakery_name }, view)}><Icon name="chat" size={18} />Message {order.bakery_name}</button>
+          <button type="button" className="ca-btn ca-btn-ghost" onClick={() => { if (!openInvoice(order, invoiceBusiness)) setUiState((current) => ({ ...current, error: 'Allow pop-ups for this site to open your invoice.' })) }}><Icon name="download" size={18} />Download invoice (PDF)</button>
           {status === 'new' ? <button type="button" className="ca-btn ca-btn-ghost" onClick={cancel}>Cancel order</button> : null}
           <button type="button" className="ca-btn ca-btn-ghost" onClick={() => { setAccountPage('help'); go('account'); setAccountPage('help') }}><Icon name="help" size={18} />Get help with this order</button>
           <p className="ca-muted ca-small">This page updates on its own.</p>

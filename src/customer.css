@@ -408,3 +408,9 @@
 .ca-ref-add input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
 .ca-mb-8 { margin: 0 0 8px; }
 .ca-error { color: #B91C1C; margin: 6px 0 0; }
+
+/* Promo code */
+.ca-promo-row { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
+.ca-promo-row .ca-btn { min-width: 88px; }
+.ca-promo-applied { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-radius: 14px; background: #ECFDF5; color: #065F46; }
+.ca-promo-applied span { flex: 1; }

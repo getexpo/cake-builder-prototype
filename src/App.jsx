@@ -640,6 +640,17 @@ function App() {
           await supabase.from('customer_profiles').upsert({ user_id: user.id, name: user.user_metadata?.full_name || null, email: user.email, updated_at: new Date().toISOString() })
         }
       }
+      // The old server is retired: the Supabase session is the customer's account.
+      if (!HAS_REMOTE_API) {
+        const user = session.user
+        setAuthTokens((current) => ({ ...current, customer: session.access_token }))
+        setAccountSessions((current) => ({ ...current, customer: { id: user.id, email: user.email, name: user.user_metadata?.full_name || user.email, role: 'customer' } }))
+        setCustomerAuthStatus('signed_in')
+        const returnTarget = peekAuthReturn()
+        clearAuthReturn()
+        if (returnTarget?.view) setView(returnTarget.view)
+        return
+      }
       try {
         const response = await apiFetch('/api/auth/google', {
           method: 'POST',
